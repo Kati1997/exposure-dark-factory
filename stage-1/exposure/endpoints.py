@@ -1,0 +1,330 @@
+"""Endpoint table and the request pipeline.
+
+Order of checks (spec section 4): route, caller permission, path ids, body,
+repeated key, stale_time, then the state the request needs.
+"""
+import json
+import re
+
+from . import planner
+from .validation import (
+    ApiError, ID_RE, format_version, int_in, invalid, not_found, parse_criticality,
+    parse_ranges, parse_version, parse_windows, require_object, valid_day,
+    valid_id, valid_package,
+)
+
+OPS, FEED, SCANNER, TEAM = "ops", "feed", "scanner", "team"
+MAX_KEY_LENGTH = 200
+
+
+class Endpoint:
+    def __init__(self, method, pattern, callers, execute, parse=None,
+                 check_path=None, idempotent=False):
+        self.method = method
+        self.pattern = re.compile(pattern)
+        self.callers = callers
+        self.execute = execute
+        self.parse = parse            # None for reads
+        self.check_path = check_path
+        self.idempotent = idempotent
+
+
+def caller_kind(caller):
+    return caller.split(":", 1)[0]
+
+
+# --- path checks ---------------------------------------------------------
+
+def check_deployment(state, caller, params):
+    dep = state.deployments.get(params["id"])
+    if dep is None:
+        raise not_found("unknown deployment")
+    if caller_kind(caller) == TEAM and dep["team_id"] != caller[len("team:"):]:
+        raise not_found("unknown deployment")
+
+
+def check_advisory(state, caller, params):
+    if params["id"] not in state.advisories:
+        raise not_found("unknown advisory")
+
+
+# --- body parsers: return the cleaned data, always including "day" -------
+
+def parse_token(state, body):
+    require_object(body, ("token", "day"), ("team_id", "role", "feed", "scanner"))
+    if not isinstance(body["token"], str) or not body["token"]:
+        raise invalid("token must be a non-empty string")
+    valid_day(body["day"])
+    targets = [name for name in ("team_id", "role", "feed", "scanner") if name in body]
+    if len(targets) != 1:
+        raise invalid("name exactly one of team_id, role, feed or scanner")
+    name = targets[0]
+    if name == "team_id":
+        team_id = valid_id(body["team_id"], "team_id")
+        if team_id not in state.team_ids:
+            raise not_found("unknown team")
+        caller = "team:" + team_id
+    elif name == "role":
+        if body["role"] not in ("feed", "scanner"):
+            raise invalid("role must be feed or scanner")
+        caller = body["role"]
+    else:
+        if body[name] is not True:
+            raise invalid("%s must be true" % name)
+        caller = name
+    return {"day": body["day"], "token": body["token"], "target": caller}
+
+
+def parse_release(state, body):
+    require_object(body, ("package", "version", "day"))
+    return {"day": valid_day(body["day"]), "package": valid_package(body["package"]),
+            "version": parse_version(body["version"])}
+
+
+def parse_advisory(state, body):
+    require_object(body, ("advisory_id", "package", "ranges", "severity", "likelihood", "day"))
+    return {"day": valid_day(body["day"]),
+            "advisory_id": valid_id(body["advisory_id"], "advisory_id"),
+            "package": valid_package(body["package"]),
+            "ranges": parse_ranges(body["ranges"]),
+            "severity": int_in(body["severity"], 0, 100, "severity"),
+            "likelihood": int_in(body["likelihood"], 0, 1000, "likelihood")}
+
+
+def parse_day_only(state, body):
+    require_object(body, ("day",))
+    return {"day": valid_day(body["day"])}
+
+
+def parse_scan(state, body):
+    require_object(body, ("day", "packages"))
+    day = valid_day(body["day"])
+    if not isinstance(body["packages"], list):
+        raise invalid("packages must be a list")
+    packages = {}
+    for item in body["packages"]:
+        require_object(item, ("package", "version"))
+        package = valid_package(item["package"])
+        if package in packages:
+            raise invalid("package listed twice")
+        packages[package] = parse_version(item["version"])
+    return {"day": day, "packages": packages}
+
+
+def parse_change(state, body):
+    require_object(body, ("day",), ("criticality", "windows"))
+    if "criticality" not in body and "windows" not in body:
+        raise invalid("a change needs criticality or windows")
+    data = {"day": valid_day(body["day"])}
+    if "criticality" in body:
+        data["criticality"] = parse_criticality(body["criticality"])
+    if "windows" in body:
+        data["windows"] = parse_windows(body["windows"])
+    return data
+
+
+def parse_plan(state, body):
+    require_object(body, ("day", "slots"))
+    return {"day": valid_day(body["day"]), "slots": int_in(body["slots"], 0, 1000, "slots")}
+
+
+# --- executors: return (status, payload) or raise ApiError ----------------
+
+def do_token(state, caller, params, data):
+    if data["token"] in state.held_tokens:
+        raise ApiError(409, "token_taken", "token is held or was held")
+    state.give_token(data["target"], data["token"])
+    target = data["target"]
+    who = {"team_id": target[len("team:"):]} if target.startswith("team:") else {"role": target}
+    return 200, {"token": dict(who, day=data["day"])}
+
+
+def do_release(state, caller, params, data):
+    if state.has_release(data["package"], data["version"]):
+        raise ApiError(409, "already_released", "version is already released")
+    state.add_release(data["package"], data["version"])
+    return 201, {"release": {"package": data["package"],
+                             "version": format_version(data["version"]), "day": data["day"]}}
+
+
+def do_advisory(state, caller, params, data):
+    if data["advisory_id"] in state.advisories:
+        raise ApiError(409, "already_exists", "advisory already exists")
+    advisory = {"advisory_id": data["advisory_id"], "package": data["package"],
+                "ranges": data["ranges"], "severity": data["severity"],
+                "likelihood": data["likelihood"], "published_day": data["day"],
+                "exploited_day": None}
+    state.add_advisory(advisory, data["day"])
+    return 201, {"advisory": state.advisory_view(advisory)}
+
+
+def do_exploited(state, caller, params, data):
+    advisory = state.advisories[params["id"]]
+    if advisory["exploited_day"] is not None:
+        raise ApiError(409, "already_exploited", "advisory is already flagged")
+    advisory["exploited_day"] = data["day"]
+    return 200, {"advisory": state.advisory_view(advisory)}
+
+
+def do_scan(state, caller, params, data):
+    for package, version in data["packages"].items():
+        if not state.has_release(package, version):
+            raise ApiError(409, "unknown_release", "%s %s is not released"
+                           % (package, format_version(version)))
+    dep = state.deployments[params["id"]]
+    dep["packages"] = dict(data["packages"])
+    dep["last_scan_day"] = data["day"]
+    state.refresh_exposures(dep["deployment_id"], data["day"])
+    return 200, {"deployment": state.deployment_view(dep)}
+
+
+def do_change(state, caller, params, data):
+    dep = state.deployments[params["id"]]
+    for field in ("criticality", "windows"):
+        if field in data:
+            dep[field] = data[field]
+    return 200, {"deployment": state.deployment_view(dep)}
+
+
+def do_plan(state, caller, params, data):
+    if data["day"] in state.plans:
+        raise ApiError(409, "already_planned", "a plan exists for this day")
+    upgrades = [{"deployment_id": dep_id, "package": package,
+                 "version": format_version(version)}
+                for dep_id, package, version in planner.build_plan(state, data["day"], data["slots"])]
+    plan = {"day": data["day"], "slots": data["slots"], "upgrades": upgrades}
+    state.plans[data["day"]] = plan
+    return 201, {"plan": plan}
+
+
+def get_deployment(state, caller, params, query):
+    return 200, {"deployment": state.deployment_view(state.deployments[params["id"]])}
+
+
+def get_advisory(state, caller, params, query):
+    return 200, {"advisory": state.advisory_view(state.advisories[params["id"]])}
+
+
+def get_summary(state, caller, params, query):
+    return 200, state.summary()
+
+
+def _first(query, name):
+    values = query.get(name)
+    return values[0] if values else None
+
+
+def _parse_limit(query):
+    raw = _first(query, "limit")
+    if raw is None:
+        return 100
+    if not re.fullmatch(r"[0-9]{1,9}", raw) or not 1 <= int(raw) <= 500:
+        raise invalid("limit must be an integer from 1 to 500")
+    return int(raw)
+
+
+def _parse_after(query):
+    raw = _first(query, "after")
+    if raw is None:
+        return None
+    parts = raw.split("/")
+    if len(parts) != 2 or not all(ID_RE.fullmatch(part) for part in parts):
+        raise invalid("after must be <deployment_id>/<advisory_id>")
+    return tuple(parts)
+
+
+def get_exposures(state, caller, params, query):
+    limit = _parse_limit(query)
+    after = _parse_after(query)
+    is_team = caller_kind(caller) == TEAM
+    wanted = _first(query, "deployment_id")
+    if wanted is not None:
+        check_deployment(state, caller, {"id": wanted})
+    found = []
+    for dep_id in state.deployment_order:
+        dep = state.deployments[dep_id]
+        if (wanted is not None and dep_id != wanted) or \
+                (is_team and dep["team_id"] != caller[len("team:"):]) or \
+                (after is not None and dep_id < after[0]):
+            continue
+        for adv_id in sorted(state.exposures[dep_id]):
+            if after is None or (dep_id, adv_id) > after:
+                found.append((dep_id, adv_id))
+                if len(found) > limit:
+                    break
+        if len(found) > limit:
+            break
+    return 200, {"exposures": [state.exposure_view(d, a) for d, a in found[:limit]],
+                 "has_more": len(found) > limit}
+
+
+ENDPOINTS = [
+    Endpoint("POST", r"/tokens", {OPS}, do_token, parse_token, idempotent=True),
+    Endpoint("POST", r"/releases", {FEED}, do_release, parse_release, idempotent=True),
+    Endpoint("POST", r"/advisories", {FEED}, do_advisory, parse_advisory, idempotent=True),
+    Endpoint("POST", r"/advisories/(?P<id>[^/]+)/exploited", {FEED}, do_exploited,
+             parse_day_only, check_advisory, True),
+    Endpoint("GET", r"/advisories/(?P<id>[^/]+)", {OPS}, get_advisory, check_path=check_advisory),
+    Endpoint("POST", r"/deployments/(?P<id>[^/]+)/scans", {SCANNER}, do_scan,
+             parse_scan, check_deployment, True),
+    Endpoint("POST", r"/deployments/(?P<id>[^/]+)/changes", {OPS}, do_change,
+             parse_change, check_deployment, True),
+    Endpoint("GET", r"/deployments/(?P<id>[^/]+)", {OPS, TEAM}, get_deployment,
+             check_path=check_deployment),
+    Endpoint("GET", r"/exposures", {OPS, TEAM}, get_exposures),
+    Endpoint("POST", r"/plans", {OPS}, do_plan, parse_plan, idempotent=True),
+    Endpoint("GET", r"/summary", {OPS}, get_summary),
+]
+
+
+def find_endpoint(method, path):
+    for endpoint in ENDPOINTS:
+        match = endpoint.pattern.fullmatch(path)
+        if match and endpoint.method == method:
+            return endpoint, match.groupdict()
+    raise not_found("unknown route")
+
+
+def check_key(key):
+    if key is None or not 1 <= len(key) <= MAX_KEY_LENGTH:
+        raise invalid("Idempotency-Key must be 1 to 200 characters")
+
+
+def process(state, caller, method, path, query, load_body, key):
+    """Run one authenticated request. Returns (status, payload, journal_event)."""
+    endpoint, params = find_endpoint(method, path)
+    if caller_kind(caller) not in endpoint.callers:
+        raise ApiError(403, "forbidden", "token may not make this call")
+    if endpoint.check_path:
+        endpoint.check_path(state, caller, params)
+    if endpoint.parse is None:
+        status, payload = endpoint.execute(state, caller, params, query)
+        return status, payload, None
+    body = load_body()
+    data = endpoint.parse(state, body)
+    check_key(key)
+    return _run_idempotent(state, caller, endpoint, params, path, body, data, key)
+
+
+def _run_idempotent(state, caller, endpoint, params, path, body, data, key):
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"))
+    previous = state.idem.get((caller, key))
+    if previous is not None:
+        if previous["path"] == path and previous["body"] == canonical:
+            return previous["status"], previous["payload"], None
+        raise ApiError(409, "idempotency_key_reuse", "key was used for another request")
+    if data["day"] < state.max_day:
+        status, payload = 409, ApiError(409, "stale_time", "day is behind the service").payload()
+    else:
+        try:
+            status, payload = endpoint.execute(state, caller, params, data)
+        except ApiError as error:
+            status, payload = error.status, error.payload()
+    if status in (200, 201):
+        state.max_day = max(state.max_day, data["day"])
+    state.idem[(caller, key)] = {"path": path, "body": canonical,
+                                 "status": status, "payload": payload}
+    event = {"op": "req", "caller": caller, "method": endpoint.method, "path": path,
+             "body": body, "key": key}
+    state.events.append(event)
+    return status, payload, event

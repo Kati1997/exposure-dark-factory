@@ -1,0 +1,175 @@
+"""Smoke tests: start the server locally and exercise the main flows."""
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.request
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+RESET = {
+    "teams": [{"team_id": "t1", "token": "tt1"}, {"team_id": "t2", "token": "tt2"}],
+    "deployments": [
+        {"deployment_id": "d1", "team_id": "t1", "criticality": 3, "windows": [0, 3]},
+        {"deployment_id": "d2", "team_id": "t2", "criticality": 1, "windows": [1]},
+    ],
+    "feed_token": "feed", "scanner_token": "scan", "ops_token": "ops",
+}
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class Base(unittest.TestCase):
+    data_dir = None
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.port = free_port()
+        cls.start()
+
+    @classmethod
+    def start(cls):
+        env = dict(os.environ, PORT=str(cls.port), DATA_DIR=cls.tmp.name)
+        cls.proc = subprocess.Popen([sys.executable, "-m", "exposure.server"], cwd=ROOT, env=env)
+        for _ in range(100):
+            try:
+                if cls.call("GET", "/health")[0] == 200:
+                    return
+            except OSError:
+                time.sleep(0.1)
+        raise RuntimeError("server did not start")
+
+    @classmethod
+    def stop(cls):
+        cls.proc.kill()
+        cls.proc.wait()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.stop()
+        cls.tmp.cleanup()
+
+    @classmethod
+    def call(cls, method, path, body=None, token=None, key=None, raw=None):
+        data = raw if raw is not None else (None if body is None else json.dumps(body).encode())
+        req = urllib.request.Request("http://127.0.0.1:%d%s" % (cls.port, path),
+                                     data=data, method=method)
+        if token:
+            req.add_header("Authorization", "Bearer " + token)
+        if key:
+            req.add_header("Idempotency-Key", key)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                text = resp.read()
+                return resp.status, json.loads(text) if text else None
+        except urllib.error.HTTPError as err:
+            text = err.read()
+            return err.code, json.loads(text) if text else None
+
+    def setUp(self):
+        self.assertEqual(self.call("POST", "/_test/reset", RESET)[0], 204)
+        self.n = 0
+
+    def post(self, path, body, token, key=None):
+        self.n += 1
+        return self.call("POST", path, body, token, key or "k%d" % self.n)
+
+    def seed(self):
+        for v in ("1.0.0", "1.1.0", "1.2.0"):
+            self.assertEqual(self.post("/releases", {"package": "libz", "version": v, "day": 0}, "feed")[0], 201)
+        adv = {"advisory_id": "A1", "package": "libz", "severity": 75, "likelihood": 1,
+               "ranges": [{"introduced": "1.0.0", "fixed": "1.2.0"}], "day": 1}
+        self.assertEqual(self.post("/advisories", adv, "feed")[0], 201)
+        scan = {"day": 2, "packages": [{"package": "libz", "version": "1.0.0"}]}
+        self.assertEqual(self.post("/deployments/d1/scans", scan, "scan")[0], 200)
+
+
+class Flows(Base):
+    def test_auth_and_errors(self):
+        self.assertEqual(self.call("GET", "/summary")[0], 401)
+        self.assertEqual(self.call("GET", "/summary", token="feed")[0], 403)
+        self.assertEqual(self.call("GET", "/nope", token="ops")[0], 404)
+        self.assertEqual(self.call("POST", "/releases", token="feed", key="x", raw=b"{")[0], 422)
+        self.assertEqual(self.post("/releases", {"package": "a", "version": "01.0.0", "day": 0}, "feed")[0], 422)
+        self.assertEqual(self.post("/releases", {"package": "a", "version": "1.0.0", "day": True}, "feed")[0], 422)
+        self.assertEqual(self.call("POST", "/releases", {"package": "a", "version": "1.0.0", "day": 0}, "feed")[0], 422)
+
+    def test_exposure_lifecycle_and_team_scope(self):
+        self.seed()
+        status, body = self.call("GET", "/exposures", token="ops")
+        self.assertEqual(status, 200)
+        exp = body["exposures"][0]
+        self.assertEqual((exp["fix_by"], exp["opened_day"], exp["version"]), (32 + 0, 2, "1.0.0"))
+        self.assertEqual(self.call("GET", "/exposures", token="tt2")[1]["exposures"], [])
+        self.assertEqual(self.call("GET", "/deployments/d1", token="tt2")[0], 404)
+        self.assertEqual(self.call("GET", "/deployments/d1", token="tt1")[0], 200)
+        self.assertEqual(self.call("GET", "/exposures?limit=0", token="ops")[0], 422)
+        self.assertEqual(self.call("GET", "/exposures?deployment_id=zz", token="ops")[0], 404)
+        self.assertEqual(self.post("/advisories/A1/exploited", {"day": 3}, "feed")[0], 200)
+        self.assertEqual(self.post("/advisories/A1/exploited", {"day": 3}, "feed")[0], 409)
+        summary = self.call("GET", "/summary", token="ops")[1]
+        self.assertEqual(summary["risk"], 3 * 75 * 10)
+        scan = {"day": 4, "packages": [{"package": "libz", "version": "1.2.0"}]}
+        self.post("/deployments/d1/scans", scan, "scan")
+        self.assertEqual(self.call("GET", "/exposures", token="ops")[1]["exposures"], [])
+
+    def test_stale_and_idempotency(self):
+        rel = {"package": "p", "version": "1.0.0", "day": 5}
+        first = self.call("POST", "/releases", rel, "feed", "same")
+        self.assertEqual(first[0], 201)
+        self.assertEqual(self.call("POST", "/releases", rel, "feed", "same"), first)
+        self.assertEqual(self.call("POST", "/releases", dict(rel, version="2.0.0"), "feed", "same")[0], 409)
+        self.assertEqual(self.post("/releases", dict(rel, version="2.0.0", day=4), "feed")[1]["error"]["code"], "stale_time")
+        self.assertEqual(self.post("/releases", rel, "feed")[1]["error"]["code"], "already_released")
+
+    def test_plan(self):
+        self.seed()
+        status, body = self.post("/plans", {"day": 3, "slots": 5}, "ops")
+        self.assertEqual(status, 201)
+        self.assertEqual(body["plan"]["upgrades"],
+                         [{"deployment_id": "d1", "package": "libz", "version": "1.2.0"}])
+        self.assertEqual(self.post("/plans", {"day": 3, "slots": 5}, "ops")[1]["error"]["code"], "already_planned")
+        self.assertEqual(self.post("/plans", {"day": 4, "slots": 0}, "ops")[1]["plan"]["upgrades"], [])
+
+    def test_tokens(self):
+        self.assertEqual(self.post("/tokens", {"team_id": "t1", "token": "new", "day": 1}, "ops")[0], 200)
+        self.assertEqual(self.call("GET", "/deployments/d1", token="tt1")[0], 401)
+        self.assertEqual(self.call("GET", "/deployments/d1", token="new")[0], 200)
+        self.assertEqual(self.post("/tokens", {"team_id": "t1", "token": "tt1", "day": 1}, "ops")[0], 409)
+        self.assertEqual(self.post("/tokens", {"role": "feed", "token": "f2", "day": 1}, "ops")[0], 200)
+        self.assertEqual(self.post("/tokens", {"team_id": "t1", "role": "feed", "token": "f3", "day": 1}, "ops")[0], 422)
+        self.assertEqual(self.post("/tokens", {"team_id": "zz", "token": "f3", "day": 1}, "ops")[0], 404)
+
+    def test_export_import(self):
+        self.seed()
+        doc = self.call("GET", "/_test/export")[1]
+        self.call("POST", "/_test/reset", RESET)
+        self.assertEqual(self.call("GET", "/exposures", token="ops")[1]["exposures"], [])
+        self.assertEqual(self.call("POST", "/_test/import", doc)[0], 204)
+        self.assertEqual(len(self.call("GET", "/exposures", token="ops")[1]["exposures"]), 1)
+        self.assertEqual(self.call("POST", "/_test/import", {"x": 1})[0], 422)
+        self.assertEqual(len(self.call("GET", "/exposures", token="ops")[1]["exposures"]), 1)
+
+    def test_restart_keeps_state(self):
+        self.seed()
+        before = self.call("GET", "/exposures", token="ops")
+        self.stop()
+        with open(os.path.join(self.tmp.name, "journal.log"), "ab") as f:
+            f.write(b'{"op":"req","tor')
+        self.start()
+        self.assertEqual(self.call("GET", "/exposures", token="ops"), before)
+        scan = {"day": 2, "packages": [{"package": "libz", "version": "1.0.0"}]}
+        self.assertEqual(self.call("POST", "/deployments/d1/scans", scan, "scan", "k4")[0], 200)
+
+
+if __name__ == "__main__":
+    unittest.main()
