@@ -16,16 +16,17 @@ Versions are dropped before the search only when no valid set could use them:
 those whose requirements no version of the required package could ever meet,
 and those equivalent to an older version (same requirements, same position
 among every range that names the package), unless they already have a slot
-in the plan. The only other limit is a guard for the 1 s request time: one plan request spends at
-most NODE_LIMIT search nodes and TIME_LIMIT seconds; deployments still to be
-searched after that count as having no valid set.
+in the plan. The only other limit is a guard for the 1 s request time: one plan request
+spends at most NODE_LIMIT search nodes and TIME_LIMIT seconds on these
+searches. It never limits single upgrades, which the planner always completes
+first; deployments still to be searched after the guard trips count as having
+no valid set.
 """
 import time
 from bisect import bisect_left, bisect_right
 from fractions import Fraction
 
 from .graph import RunIndex
-from .groups import Group
 from .ranges import in_range
 
 MAX_OPTIONS = 64
@@ -65,7 +66,7 @@ class Option:
 
 
 class SetSearch:
-    def __init__(self, state, dep_id, day, available, budget):
+    def __init__(self, state, dep_id, available, budget, all_groups):
         self.state = state
         self.dep_id = dep_id
         self.budget = budget
@@ -73,23 +74,25 @@ class SetSearch:
         self.releases = {pkgkey: state.find_release(pkgkey, version)
                          for pkgkey, version in self.cur.items()}
         self.index = RunIndex(self.cur, self.releases)
-        self.newer = {pkgkey: [v for v in available[pkgkey] if v > version]
+        self.newer = {pkgkey: available[pkgkey][bisect_right(available[pkgkey], version):]
                       for pkgkey, version in self.cur.items()}
         self.linked = self._linked_packages()
-        self.groups = self._groups(day, self.linked)
-        self.constrained = bool(self.groups)
+        self.groups = {pkgkey: g for pkgkey, g in all_groups.items() if pkgkey in self.linked}
+        self.shared_packages = sorted(k for k in self.linked if k[0] != "plain")
         self.pruned = False
         self.found = {}
 
-    def _groups(self, day, linked):
-        """Exposure groups on packages whose upgrades depend on other running packages."""
-        by_pkg = {}
-        for adv_id, record in self.state.exposures[self.dep_id].items():
-            advisory = self.state.advisories[adv_id]
-            if advisory["pkgkey"] in linked:
-                by_pkg.setdefault(advisory["pkgkey"], []).append((advisory, record))
-        return {pkgkey: Group(self.state, self.dep_id, pkgkey, items, day)
-                for pkgkey, items in by_pkg.items()}
+    def valid_single(self, plan_assign, pkgkey, version):
+        """Whether `version` can join the deployment's planned upgrades as one more upgrade."""
+        if pkgkey not in self.linked:
+            return not version.requires
+        assign = {k: v for k, v in plan_assign.items() if k in self.linked}
+        assign[pkgkey] = version
+        return not self.index.violations(assign)
+
+    def newer_versions(self, pkgkey):
+        """Every newer released, non-yanked version of a running package (satisfiable ones once pruned)."""
+        return self.all_newer[pkgkey] if self.pruned else self.newer[pkgkey]
 
     def _linked_packages(self):
         """Running packages in a component of two or more, linked by any release's requirements."""
@@ -116,14 +119,15 @@ class SetSearch:
         changed = True
         while changed:
             changed = False
-            for pkgkey, versions in self.newer.items():
-                kept = [v for v in versions if self._satisfiable(pkgkey, v)]
-                if len(kept) != len(versions):
+            for pkgkey in self.linked:
+                kept = [v for v in self.newer[pkgkey] if self._satisfiable(pkgkey, v)]
+                if len(kept) != len(self.newer[pkgkey]):
                     self.newer[pkgkey] = kept
                     changed = True
-        self.all_newer = {pkgkey: list(versions) for pkgkey, versions in self.newer.items()}
+        self.all_newer = {pkgkey: list(self.newer[pkgkey]) for pkgkey in self.linked}
         ranges = self._requirement_ranges()
-        self.newer = {pkgkey: self._representatives(pkgkey, ranges) for pkgkey in self.cur}
+        for pkgkey in self.linked:
+            self.newer[pkgkey] = self._representatives(pkgkey, ranges)
         self.pruned = True
 
     def _requirement_ranges(self):
@@ -180,24 +184,25 @@ class SetSearch:
                     best = top[:2]
         return best
 
-    def best_extension(self, plan_assign, keys, remaining):
+    def best_extension(self, plan_assign, keys, targets, remaining):
         """Best valid set to add to the plan's upgrades of this deployment, or None.
 
-        `keys` is the set of slot keys in the plan; only those of this
-        deployment's wren, heron and crane packages can change what a set costs.
+        `keys` is the set of slot keys in the plan and `targets` the versions the
+        plan moves each shared package to; only those of this deployment's wren,
+        heron and crane packages can change what a set costs.
         """
         plan_assign = {k: v for k, v in plan_assign.items() if k in self.linked}
         best = None
-        for option in self._options(plan_assign, keys, remaining):
+        for option in self._options(plan_assign, keys, targets, remaining):
             if best is None or option.rank > best.rank:
                 best = option
         return best
 
-    def _options(self, plan_assign, keys, remaining):
+    def _options(self, plan_assign, keys, targets, remaining):
         """Fitting valid sets; a search is reused while the plan changes nothing it depends on."""
         if self.budget.exhausted:
             return []
-        shared = frozenset(k for k in keys if k[0] in self.cur)
+        shared = tuple(len(targets.get(pkgkey, ())) for pkgkey in self.shared_packages)
         signature = (frozenset(plan_assign.items()), shared)
         cached = self.found.get(signature)
         if cached and cached[0] >= remaining:

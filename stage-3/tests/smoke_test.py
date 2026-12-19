@@ -317,6 +317,15 @@ class Stage3(Stage2):
         self.assertEqual([(u["package"], u["version"]) for u in upgrades],
                          [("app", "2.0.0"), ("libz", "1.4.0")])
 
+    def test_rule_4_single_upgrade_beyond_the_oldest_closing_version(self):
+        self.rel("libz", "1.0.0"), self.rel("libz", "1.1.0")
+        self.rel("libz", "1.2.0", [req("ghost")]), self.rel("libz", "1.3.0")
+        self.rel("app", "1.0.0", [req("libz", "1.0.0")])
+        self.advise("A1", "plain", "libz", None, "1.2.0", day=1)
+        self.scan("d1", [("plain", "libz", "1.0.0"), ("plain", "app", "1.0.0")], day=2)
+        upgrades = self.post("/plans", {"day": 3, "slots": 1}, "ops")[1]["plan"]["upgrades"]
+        self.assertEqual([(u["package"], u["version"]) for u in upgrades], [("libz", "1.3.0")])
+
     def test_rule_4_sets_of_any_size(self):
         self.rel("libz", "1.0.0"), self.rel("libz", "1.1.0")
         clients = ["c%d" % i for i in range(8)]
