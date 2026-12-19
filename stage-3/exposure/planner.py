@@ -42,9 +42,12 @@ class Planner:
         self.shared = {}         # shared pkgkey -> [Group], unassigned
         self.candidates = {}     # Group -> versions to try as a single upgrade
         self.groups = []         # every Group, in deployment order
+        self.touched_deps = None  # deployments whose upgrades changed since the last sweep (None: all)
+        self.touched_pkgs = set()  # shared packages that gained a slot since the last sweep
         self.searches = {}       # dep_id -> SetSearch, for deployments with linked exposed packages
         self.bounds = {}         # dep_id -> best single closing gain ignoring requirements
         self.budget = Budget()
+        self.found = {}          # searches shared by deployments in the same class
         available = {}
         for dep_id in state.deployment_order:
             dep = state.deployments[dep_id]
@@ -62,7 +65,7 @@ class Planner:
 
     def _add_deployment(self, dep_id, available):
         groups = self._exposure_groups(dep_id)
-        search = SetSearch(self.state, dep_id, available, self.budget, groups)
+        search = SetSearch(self.state, dep_id, available, self.budget, groups, self.found)
         if search.groups:
             self.searches[dep_id] = search
         for pkgkey, group in groups.items():
@@ -146,12 +149,15 @@ class Planner:
 
     def _choose(self, dep_id, pkgkey, version):
         self.chosen.setdefault(dep_id, {})[pkgkey] = version
+        if self.touched_deps is not None:
+            self.touched_deps.add(dep_id)
         self.bounds.pop(dep_id, None)
         if pkgkey[0] == PLAIN:
             self.keys.add(slot_key(dep_id, pkgkey, version))
         else:
             self.keys.add(slot_key(None, pkgkey, version))
             self.targets.setdefault(pkgkey, []).append(version)
+            self.touched_pkgs.add(pkgkey)
 
     def _take_shared(self, pkgkey, version):
         remaining = []
@@ -196,9 +202,14 @@ class Planner:
                     self._take_shared(pkgkey, version)
 
     def _sweep(self):
-        """Add every allowed single upgrade that still closes an exposure and fits the slots."""
+        """Add every allowed single upgrade that still closes an exposure and fits the slots.
+
+        Only groups whose answer can have changed are looked at: those of a
+        deployment whose upgrades changed, and those on a shared package that
+        gained a slot (a free join). The first sweep looks at every group.
+        """
         progress = False
-        for group in self.groups:
+        for group in self._swept_groups():
             if group.pkgkey in self._plan_assign(group.dep_id):
                 continue
             option = self._best_fitting(group)
@@ -206,6 +217,13 @@ class Planner:
                 self._choose(group.dep_id, group.pkgkey, option)
                 progress = True
         return progress
+
+    def _swept_groups(self):
+        deps, pkgs = self.touched_deps, self.touched_pkgs
+        self.touched_deps, self.touched_pkgs = set(), set()
+        if deps is None:
+            return list(self.groups)
+        return [g for g in self.groups if g.dep_id in deps or g.pkgkey in pkgs]
 
     def _best_fitting(self, group):
         """The allowed upgrade of `group` that closes the most and fits: a slot in the plan is free."""

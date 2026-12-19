@@ -66,7 +66,7 @@ class Option:
 
 
 class SetSearch:
-    def __init__(self, state, dep_id, available, budget, all_groups):
+    def __init__(self, state, dep_id, available, budget, all_groups, shared_found):
         self.state = state
         self.dep_id = dep_id
         self.budget = budget
@@ -80,7 +80,18 @@ class SetSearch:
         self.groups = {pkgkey: g for pkgkey, g in all_groups.items() if pkgkey in self.linked}
         self.shared_packages = sorted(k for k in self.linked if k[0] != "plain")
         self.pruned = False
-        self.found = {}
+        self.found = shared_found.setdefault(self._class_key(), {})
+
+    def _class_key(self):
+        """Deployments with this key run the same linked releases under the same advisories.
+
+        The valid sets of one such deployment are those of every other; only the
+        value of a set (its gain) differs, so searches are shared between them.
+        """
+        run = frozenset((k, self.cur[k]) for k in self.linked)
+        advisories = frozenset((k, frozenset(a["advisory_id"] for a, _ in g.items))
+                               for k, g in self.groups.items())
+        return run, advisories
 
     def valid_single(self, plan_assign, pkgkey, version):
         """Whether `version` can join the deployment's planned upgrades as one more upgrade."""
@@ -205,14 +216,15 @@ class SetSearch:
         shared = tuple(len(targets.get(pkgkey, ())) for pkgkey in self.shared_packages)
         signature = (frozenset(plan_assign.items()), shared)
         cached = self.found.get(signature)
-        if cached and cached[0] >= remaining:
-            fitting = [o for o in cached[1] if o.cost <= remaining]
-            if fitting or cached[0] == remaining:
-                return fitting
+        if cached and cached[1] >= remaining:
+            fitting = [o for o in cached[2] if o.cost <= remaining]
+            if fitting or cached[1] == remaining:
+                return [o if cached[0] == self.dep_id else self._option(o.delta, keys)
+                        for o in fitting]
         if not self.pruned:
             self._prune_versions()
         options = self._search(plan_assign, keys, remaining)
-        self.found[signature] = (remaining, options)
+        self.found[signature] = (self.dep_id, remaining, options)
         return options
 
     def _option(self, delta, keys):
