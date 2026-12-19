@@ -306,6 +306,28 @@ class Stage3(Stage2):
         self.assertEqual([(u["package"], u["version"]) for u in upgrades],
                          [("api", "2.0.0"), ("libz", "1.1.0"), ("worker", "2.0.0")])
 
+    def test_rule_4_considers_every_closing_version(self):
+        for v in range(6):
+            self.rel("libz", "1.%d.0" % v)
+        self.rel("app", "1.0.0", [req("libz", None, "1.1.0")])
+        self.rel("app", "2.0.0", [req("libz", "1.4.0", "2.0.0")])
+        self.advise("A1", "plain", "libz", None, "1.1.0", day=1)
+        self.scan("d1", [("plain", "libz", "1.0.0"), ("plain", "app", "1.0.0")], day=2)
+        upgrades = self.post("/plans", {"day": 7, "slots": 5}, "ops")[1]["plan"]["upgrades"]
+        self.assertEqual([(u["package"], u["version"]) for u in upgrades],
+                         [("app", "2.0.0"), ("libz", "1.4.0")])
+
+    def test_rule_4_sets_of_any_size(self):
+        self.rel("libz", "1.0.0"), self.rel("libz", "1.1.0")
+        clients = ["c%d" % i for i in range(8)]
+        for c in clients:
+            self.rel(c, "1.0.0", [req("libz", None, "1.1.0")])
+            self.rel(c, "2.0.0", [req("libz", "1.1.0")])
+        self.advise("A1", "plain", "libz", None, "1.1.0", day=1)
+        self.scan("d1", [("plain", p, "1.0.0") for p in ["libz"] + clients], day=2)
+        self.assertEqual(self.post("/plans", {"day": 3, "slots": 8}, "ops")[1]["plan"]["upgrades"], [])
+        self.assertEqual(len(self.post("/plans", {"day": 4, "slots": 9}, "ops")[1]["plan"]["upgrades"]), 9)
+
     def test_as_of(self):
         self.clients_fixture()
         self.post("/advisories/A1/exploited", {"day": 6}, "feed")

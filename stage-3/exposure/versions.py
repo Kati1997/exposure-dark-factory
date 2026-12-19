@@ -4,7 +4,6 @@ parse_version(ecosystem, text) returns a Version: it keeps the text as written
 and orders (and equals) by a key computed from the ecosystem's rules.
 """
 import re
-from functools import total_ordering
 
 from .errors import invalid
 
@@ -25,11 +24,11 @@ CRANE_PAD_LENGTH = 40
 CRANE_PAD = ((0,), 0)
 
 
-@total_ordering
 class Version:
     def __init__(self, text, key):
         self.text = text
         self.key = key
+        self._hash = hash(key)
         self.requires = ()        # [(package name, (introduced, fixed))], set on releases
         self.requires_view = []   # the same, as the API shows it
 
@@ -39,8 +38,17 @@ class Version:
     def __lt__(self, other):
         return self.key < other.key
 
+    def __le__(self, other):
+        return self.key <= other.key
+
+    def __gt__(self, other):
+        return self.key > other.key
+
+    def __ge__(self, other):
+        return self.key >= other.key
+
     def __hash__(self):
-        return hash(self.key)
+        return self._hash
 
 
 def _plain_key(text):

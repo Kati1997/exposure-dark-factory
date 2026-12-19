@@ -2,33 +2,35 @@
 
 An upgrade set is valid when, applied together, every requirement of an
 upgraded package's new release holds and so does every requirement of a
-running package that names an upgraded package (graph.violations). Helper
-upgrades (packages upgraded only to satisfy a requirement) are found by
-depth-first search from each closing upgrade.
+running package that names an upgraded package (graph.RunIndex). The search
+starts from each upgrade that closes an exposure and repeatedly fixes the first
+broken requirement, either by upgrading the required package to a version
+inside the range or by upgrading the requiring package. It works breadth-first,
+one more upgrade per level, and stops at the first level that has a set fitting
+the free slots (keeping at most MAX_OPTIONS of them to compare by value, which
+never hides whether a fitting set exists). Every state is visited once.
 
-The search deepens the allowed set size one upgrade at a time and stops at
-the smallest size that has a valid set, so it returns the sets with the fewest
-upgrades. Bounds (the search is exact within them):
-* closing versions of a package: at most CLASS_LIMIT oldest per set of
-  exposures they close;
-* helper versions tried per violation: at most FIX_LIMIT, oldest first;
-* a set holds at most MAX_SET_SIZE upgrades;
-* one deployment's search spends at most SEARCH_NODE_LIMIT nodes, and one plan
-  request at most NODE_LIMIT nodes and TIME_LIMIT seconds, after which deployments not yet searched count as having no valid set.
+Nothing is capped except by what the plan can use: sets never hold more
+upgrades than the free slots plus the packages whose upgrade can reuse a slot.
+Versions are dropped before the search only when no valid set could use them:
+those whose requirements no version of the required package could ever meet,
+and those equivalent to an older version (same requirements, same position
+among every range that names the package), unless they already have a slot
+in the plan. The only other limit is a guard for the 1 s request time: one plan request spends at
+most NODE_LIMIT search nodes and TIME_LIMIT seconds; deployments still to be
+searched after that count as having no valid set.
 """
 import time
+from bisect import bisect_left, bisect_right
 from fractions import Fraction
 
-from .groups import Group
 from .graph import RunIndex
+from .groups import Group
 from .ranges import in_range
 
-CLASS_LIMIT = 3
-FIX_LIMIT = 12
-MAX_SET_SIZE = 6
-SEARCH_NODE_LIMIT = 1500
-NODE_LIMIT = 60000
-TIME_LIMIT = 0.4
+MAX_OPTIONS = 64
+NODE_LIMIT = 400000
+TIME_LIMIT = 0.7
 
 
 def slot_key(dep_id, pkgkey, version):
@@ -43,14 +45,14 @@ class Budget:
         self.nodes = 0
         self.deadline = time.monotonic() + TIME_LIMIT
 
+    @property
+    def exhausted(self):
+        return self.nodes > NODE_LIMIT or time.monotonic() > self.deadline
+
     def spend(self):
         """Count one search node; False once the plan request has used its allowance."""
         self.nodes += 1
         return self.nodes <= NODE_LIMIT and (self.nodes % 32 or time.monotonic() < self.deadline)
-
-    @property
-    def exhausted(self):
-        return self.nodes > NODE_LIMIT or time.monotonic() > self.deadline
 
 
 class Option:
@@ -59,9 +61,7 @@ class Option:
         self.gain = gain
         self.closed = closed
         self.cost = cost
-
-    def rank(self):
-        return (self.cost == 0, Fraction(self.gain, max(self.cost, 1)), self.closed, -len(self.delta))
+        self.rank = (cost == 0, Fraction(gain, max(cost, 1)), closed, -len(delta))
 
 
 class SetSearch:
@@ -72,56 +72,103 @@ class SetSearch:
         self.cur = state.deployments[dep_id]["packages"]
         self.releases = {pkgkey: state.find_release(pkgkey, version)
                          for pkgkey, version in self.cur.items()}
-        self.closing = {}
         self.index = RunIndex(self.cur, self.releases)
-        self.spent = 0
         self.newer = {pkgkey: [v for v in available[pkgkey] if v > version]
                       for pkgkey, version in self.cur.items()}
-        self.groups = self._groups(day)
-        self.constrained = self._is_constrained()
+        self.linked = self._linked_packages()
+        self.groups = self._groups(day, self.linked)
+        self.constrained = bool(self.groups)
+        self.pruned = False
         self.found = {}
 
-    def _groups(self, day):
+    def _groups(self, day, linked):
+        """Exposure groups on packages whose upgrades depend on other running packages."""
         by_pkg = {}
         for adv_id, record in self.state.exposures[self.dep_id].items():
             advisory = self.state.advisories[adv_id]
-            by_pkg.setdefault(advisory["pkgkey"], []).append((advisory, record))
+            if advisory["pkgkey"] in linked:
+                by_pkg.setdefault(advisory["pkgkey"], []).append((advisory, record))
         return {pkgkey: Group(self.state, self.dep_id, pkgkey, items, day)
                 for pkgkey, items in by_pkg.items()}
 
-    def _is_constrained(self):
-        """True when some release of a running package requires another running package."""
+    def _linked_packages(self):
+        """Running packages in a component of two or more, linked by any release's requirements."""
+        parent = {pkgkey: pkgkey for pkgkey in self.cur}
+
+        def find(pkgkey):
+            while parent[pkgkey] != pkgkey:
+                parent[pkgkey] = parent[parent[pkgkey]]
+                pkgkey = parent[pkgkey]
+            return pkgkey
+
         for pkgkey in self.cur:
             for release in [self.releases[pkgkey]] + self.newer[pkgkey]:
-                if any((pkgkey[0], name) in self.cur for name, _ in release.requires):
-                    return True
-        return False
+                for name, _ in release.requires:
+                    if (pkgkey[0], name) in self.cur:
+                        parent[find(pkgkey)] = find((pkgkey[0], name))
+        sizes = {}
+        for pkgkey in self.cur:
+            sizes[find(pkgkey)] = sizes.get(find(pkgkey), 0) + 1
+        return {pkgkey for pkgkey in self.cur if sizes[find(pkgkey)] > 1}
+
+    def _prune_versions(self):
+        """Drop candidate versions whose requirements no version of the required package can meet."""
+        changed = True
+        while changed:
+            changed = False
+            for pkgkey, versions in self.newer.items():
+                kept = [v for v in versions if self._satisfiable(pkgkey, v)]
+                if len(kept) != len(versions):
+                    self.newer[pkgkey] = kept
+                    changed = True
+        self.all_newer = {pkgkey: list(versions) for pkgkey, versions in self.newer.items()}
+        ranges = self._requirement_ranges()
+        self.newer = {pkgkey: self._representatives(pkgkey, ranges) for pkgkey in self.cur}
+        self.pruned = True
+
+    def _requirement_ranges(self):
+        """{pkgkey: [range]} of every requirement, in any candidate release, that names it."""
+        ranges = {}
+        for pkgkey, versions in self.all_newer.items():
+            for release in [self.releases[pkgkey]] + versions:
+                for name, rng in release.requires:
+                    ranges.setdefault((pkgkey[0], name), []).append(rng)
+        return ranges
+
+    def _representatives(self, pkgkey, requirement_ranges):
+        """The oldest version of each class of versions no valid set can tell apart."""
+        bounds = self._bounds(pkgkey, requirement_ranges.get(pkgkey, []))
+        seen, reps = set(), []
+        for version in self.all_newer[pkgkey]:
+            signature = (tuple((name, low and low.key, high and high.key)
+                               for name, (low, high) in version.requires),
+                         bisect_right(bounds, version))
+            if signature not in seen:
+                seen.add(signature)
+                reps.append(version)
+        return reps
+
+    def _bounds(self, pkgkey, requirement_ranges):
+        """Sorted version bounds of every range that decides what a version of `pkgkey` does."""
+        ranges = list(requirement_ranges)
+        if pkgkey in self.groups:
+            ranges.extend(rng for advisory, _ in self.groups[pkgkey].items for rng in advisory["ranges"])
+        bounds = {b.key: b for low, high in ranges for b in (low, high) if b is not None}
+        return sorted(bounds.values())
+
+    def _satisfiable(self, pkgkey, release):
+        for name, rng in release.requires:
+            target = (pkgkey[0], name)
+            if target not in self.cur:
+                return False
+            options = [self.cur[target]] + self.newer[target]
+            low, _ = rng
+            first = 0 if low is None else bisect_left(options, low)
+            if first >= len(options) or not in_range(options[first], rng):
+                return False
+        return True
 
     # --- search -----------------------------------------------------------------
-
-    def best_extension(self, plan_assign, keys, remaining):
-        """Best valid set to add to the plan's upgrades of this deployment, or None."""
-        best = None
-        for delta in self._valid_sets(plan_assign):
-            cost = len({slot_key(self.dep_id, p, v) for p, v in delta.items()} - keys)
-            if cost > remaining:
-                continue
-            gain = closed = 0
-            for pkgkey, version in delta.items():
-                if pkgkey in self.groups:
-                    g_gain, g_closed = self.groups[pkgkey].evaluate(version)
-                    gain += g_gain
-                    closed += g_closed
-            option = Option(delta, gain, closed, cost)
-            if best is None or option.rank() > best.rank():
-                best = option
-        return best
-
-    def _valid_sets(self, plan_assign):
-        signature = frozenset(plan_assign.items())
-        if signature not in self.found:
-            self.found[signature] = self._search(plan_assign)
-        return self.found[signature]
 
     def upper_bound(self, plan_assign):
         """(gain, closed) of the best single closing upgrade, ignoring requirements; None if none."""
@@ -133,71 +180,101 @@ class SetSearch:
                     best = top[:2]
         return best
 
-    def _search(self, plan_assign):
-        results = []
-        self.spent = 0
-        for limit in range(1, MAX_SET_SIZE + 1):
-            for pkgkey in sorted(self.groups):
-                if pkgkey in plan_assign:
-                    continue
-                for version in self._closing_versions(pkgkey):
-                    if self.budget.exhausted or self.spent > SEARCH_NODE_LIMIT:
-                        return results
-                    assign = dict(plan_assign)
-                    assign[pkgkey] = version
-                    self._dfs(assign, plan_assign, limit, set(), results)
-            if results:
-                break
-        return results
+    def best_extension(self, plan_assign, keys, remaining):
+        """Best valid set to add to the plan's upgrades of this deployment, or None.
 
-    def _closing_versions(self, pkgkey):
-        """Newer versions that close an exposure: the oldest few per set of exposures closed."""
-        if pkgkey in self.closing:
-            return self.closing[pkgkey]
-        group = self.groups[pkgkey]
-        per_class = {}
-        for version in self.newer[pkgkey]:
-            if group.evaluate(version)[1]:
-                closed = frozenset(adv["advisory_id"] for adv, _ in group.items
-                                   if not any(in_range(version, r) for r in adv["ranges"]))
-                per_class.setdefault(closed, []).append(version)
-        chosen = [v for versions in per_class.values() for v in versions[:CLASS_LIMIT]]
-        self.closing[pkgkey] = sorted(chosen)
-        return self.closing[pkgkey]
+        `keys` is the set of slot keys in the plan; only those of this
+        deployment's wren, heron and crane packages can change what a set costs.
+        """
+        plan_assign = {k: v for k, v in plan_assign.items() if k in self.linked}
+        best = None
+        for option in self._options(plan_assign, keys, remaining):
+            if best is None or option.rank > best.rank:
+                best = option
+        return best
 
-    def _dfs(self, assign, plan_assign, limit, seen, results):
-        signature = frozenset(assign.items())
-        self.spent += 1
-        if signature in seen or self.spent > SEARCH_NODE_LIMIT or not self.budget.spend():
-            return
-        seen.add(signature)
-        broken = self.index.violations(assign)
-        if not broken:
-            results.append({k: v for k, v in assign.items() if k not in plan_assign})
-            return
-        if len(assign) - len(plan_assign) >= limit:
-            return
-        package, required, rng = broken[0]
-        for fixed in (required, package):
-            for version in self._fixes(fixed, package, required, rng, assign):
-                assign[fixed] = version
-                self._dfs(assign, plan_assign, limit, seen, results)
-                del assign[fixed]
-
-    def _fixes(self, fixed, package, required, rng, assign):
-        """Versions to upgrade `fixed` to, oldest first, that resolve a broken requirement."""
-        if fixed in assign or fixed not in self.cur:
+    def _options(self, plan_assign, keys, remaining):
+        """Fitting valid sets; a search is reused while the plan changes nothing it depends on."""
+        if self.budget.exhausted:
             return []
-        out = []
-        for version in self.newer[fixed]:
-            if fixed == required:
-                good = in_range(version, rng)
-            else:
-                required_version = assign.get(required) or self.cur.get(required)
-                good = all(required_version is not None and in_range(required_version, r)
-                           for name, r in version.requires if (fixed[0], name) == required)
-            if good:
-                out.append(version)
-                if len(out) >= FIX_LIMIT:
-                    break
-        return out
+        shared = frozenset(k for k in keys if k[0] in self.cur)
+        signature = (frozenset(plan_assign.items()), shared)
+        cached = self.found.get(signature)
+        if cached and cached[0] >= remaining:
+            fitting = [o for o in cached[1] if o.cost <= remaining]
+            if fitting or cached[0] == remaining:
+                return fitting
+        if not self.pruned:
+            self._prune_versions()
+        options = self._search(plan_assign, keys, remaining)
+        self.found[signature] = (remaining, options)
+        return options
+
+    def _option(self, delta, keys):
+        cost = len({slot_key(self.dep_id, p, v) for p, v in delta.items()} - keys)
+        gain = closed = 0
+        for pkgkey, version in delta.items():
+            if pkgkey in self.groups:
+                g_gain, g_closed = self.groups[pkgkey].evaluate(version)
+                gain += g_gain
+                closed += g_closed
+        return Option(delta, gain, closed, cost)
+
+    def _candidates(self, pkgkey):
+        """Representative versions plus versions whose slot is already in the plan."""
+        if pkgkey not in self._extras:
+            extra = [v for v in self.all_newer[pkgkey]
+                     if slot_key(None, pkgkey, v) in self._keys] if pkgkey[0] != "plain" else []
+            self._extras[pkgkey] = sorted(set(self.newer[pkgkey]) | set(extra)) if extra \
+                else self.newer[pkgkey]
+        return self._extras[pkgkey]
+
+    def _search(self, plan_assign, keys, remaining):
+        """Valid closing sets that fit `remaining` slots, from the first level that has any."""
+        free_slots = sum(1 for pkgkey in self.linked if pkgkey[0] != "plain")
+        limit = min(len(self.linked) - len(plan_assign), remaining + free_slots)
+        self._keys, self._extras = keys, {}
+        seen, frontier, options = set(), [], []
+        for pkgkey in sorted(self.groups):
+            if pkgkey not in plan_assign:
+                for version in self._candidates(pkgkey):
+                    if self.groups[pkgkey].evaluate(version)[1]:
+                        self._push(dict(plan_assign), pkgkey, version, seen, frontier)
+        for level in range(1, limit + 1):
+            frontier = self._expand(frontier, plan_assign, level == limit, seen, options, remaining)
+            if options or not frontier:
+                break
+        return options
+
+    @staticmethod
+    def _push(assign, pkgkey, version, seen, frontier):
+        assign[pkgkey] = version
+        signature = frozenset(assign.items())
+        if signature not in seen:
+            seen.add(signature)
+            frontier.append(assign)
+
+    def _expand(self, frontier, plan_assign, last_level, seen, options, remaining):
+        """Collect the fitting valid sets of this level; return the states one more upgrade away."""
+        following = []
+        for assign in frontier:
+            if not self.budget.spend() or len(options) >= MAX_OPTIONS:
+                return []
+            broken = self.index.violations(assign)
+            if not broken:
+                option = self._option({k: v for k, v in assign.items() if k not in plan_assign}, self._keys)
+                if option.cost <= remaining:
+                    options.append(option)
+            elif not last_level:
+                self._fix(assign, broken[0], seen, following)
+        return following
+
+    def _fix(self, assign, violation, seen, following):
+        """States that resolve a broken requirement by upgrading one more package."""
+        package, required, rng = violation
+        for fixed in (required, package):
+            if fixed in assign or fixed not in self.cur:
+                continue
+            for version in self._candidates(fixed):
+                if fixed != required or in_range(version, rng):
+                    self._push(dict(assign), fixed, version, seen, following)

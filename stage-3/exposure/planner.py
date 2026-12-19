@@ -4,20 +4,20 @@ A plan is, per deployment, a set of upgrades carried out together (rule 3).
 Upgrades of one wren, heron or crane package to one version share a slot;
 each plain upgrade takes its own slot.
 
-Deployments split in two kinds:
+A deployment's exposed packages split in two kinds:
 
-* simple: no release involved (run or candidate) requires a package the
-  deployment runs. Each package is upgraded independently, so the plan picks,
+* simple: packages no release (run or candidate) links to another running
+  package. Each is upgraded independently, so the plan picks,
   greedily and per slot, the best single upgrade or the best shared target
   version with every deployment it helps.
-* constrained: some requirement ties running packages together. A bounded
-  depth-first search (dependencies.py) finds the sets of upgrades that satisfy
+* constrained: packages that some requirement ties together. A breadth-first
+  search (dependencies.py) finds the sets of upgrades that satisfy
   rule 3 and close an exposure; their value per new slot competes in the same
   greedy loop.
 
 The greedy loop stops only when the slots are used or no option fits, and a
-final pass keeps adding what still fits, so rule 4 holds within the search
-bounds stated in dependencies.py.
+final pass keeps adding what still fits, so rule 4 holds (dependencies.py
+states the one time guard that can end a search early).
 """
 import heapq
 import itertools
@@ -39,7 +39,7 @@ class Planner:
         self.day = day
         self.slots = slots
         self.keys = set()        # slot keys in use
-        self.chosen = {}         # (dep_id, pkgkey) -> released Version
+        self.chosen = {}         # dep_id -> {pkgkey: released Version}
         self.targets = {}        # shared pkgkey -> [Version] in the plan
         self.heap = []
         self.sequence = itertools.count()
@@ -60,8 +60,7 @@ class Planner:
             search = SetSearch(state, dep_id, day, available, self.budget)
             if search.constrained:
                 self.searches[dep_id] = search
-            else:
-                self._add_simple_groups(dep_id, available)
+            self._add_simple_groups(dep_id, available, search.groups)
         for pkgkey in self.shared:
             self._push_shared(pkgkey)
         for dep_id in self.searches:
@@ -69,11 +68,12 @@ class Planner:
 
     # --- simple deployments -------------------------------------------------
 
-    def _add_simple_groups(self, dep_id, available):
+    def _add_simple_groups(self, dep_id, available, searched):
         by_pkg = {}
         for adv_id, record in self.state.exposures[dep_id].items():
             advisory = self.state.advisories[adv_id]
-            by_pkg.setdefault(advisory["pkgkey"], []).append((advisory, record))
+            if advisory["pkgkey"] not in searched:
+                by_pkg.setdefault(advisory["pkgkey"], []).append((advisory, record))
         for pkgkey, items in by_pkg.items():
             group = Group(self.state, dep_id, pkgkey, items, self.day)
             usable = [v for v in available[pkgkey] if not v.requires]
@@ -116,15 +116,18 @@ class Planner:
             first = min(g.dep_id for g in self.shared[pkgkey] if g.evaluate(version)[1])
             self._push(gain, closed, 1, first, pkgkey, "shared", (pkgkey, version, stamp))
 
+    def _choose(self, dep_id, pkgkey, version):
+        self.chosen.setdefault(dep_id, {})[pkgkey] = version
+
     def _take_plain(self, group, version):
-        self.chosen[(group.dep_id, group.pkgkey)] = version
+        self._choose(group.dep_id, group.pkgkey, version)
         self.keys.add(slot_key(group.dep_id, group.pkgkey, version))
 
     def _take_shared(self, pkgkey, version):
         remaining = []
         for group in self.shared[pkgkey]:
             if group.evaluate(version)[1]:
-                self.chosen[(group.dep_id, pkgkey)] = version
+                self._choose(group.dep_id, pkgkey, version)
             else:
                 remaining.append(group)
         self.shared[pkgkey] = remaining
@@ -138,7 +141,7 @@ class Planner:
     # --- constrained deployments --------------------------------------------
 
     def _plan_assign(self, dep_id):
-        return {pkgkey: v for (d, pkgkey), v in self.chosen.items() if d == dep_id}
+        return self.chosen.get(dep_id, {})
 
     def _best_set(self, dep_id):
         remaining = self.slots - len(self.keys)
@@ -152,7 +155,7 @@ class Planner:
 
     def _take_set(self, dep_id, option):
         for pkgkey, version in option.delta.items():
-            self.chosen[(dep_id, pkgkey)] = version
+            self._choose(dep_id, pkgkey, version)
             if pkgkey[0] == PLAIN:
                 self.keys.add(slot_key(dep_id, pkgkey, version))
             else:
@@ -207,14 +210,15 @@ class Planner:
                 usable = sorted(v for v in self.targets.get(pkgkey, []) if not v.requires)
                 best = group.best(usable)
                 if best:
-                    self.chosen[(group.dep_id, pkgkey)] = best[2]
+                    self._choose(group.dep_id, pkgkey, best[2])
                     groups.remove(group)
                     joined = True
         return joined
 
     def _upgrades(self):
         return [(dep_id, pkgkey[0], pkgkey[1], version)
-                for (dep_id, pkgkey), version in sorted(self.chosen.items(), key=lambda i: i[0])]
+                for dep_id in sorted(self.chosen)
+                for pkgkey, version in sorted(self.chosen[dep_id].items())]
 
 
 def build_plan(state, day, slots):

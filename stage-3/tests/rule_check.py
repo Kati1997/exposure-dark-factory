@@ -1,4 +1,4 @@
-"""Randomised check of rules 3 and 4 against brute force: python tests/rule_check.py <cases>."""
+"""Randomised check of rules 3 and 4 against brute force: python tests/rule_check.py <cases> [big]."""
 import itertools, random, sys
 sys.path.insert(0, __import__('os').path.dirname(__import__('os').path.dirname(__import__('os').path.abspath(__file__))))
 from exposure.state import State
@@ -10,6 +10,7 @@ from exposure.dependencies import slot_key
 def run(seed):
     rnd = random.Random(seed)
     nd = rnd.randint(1, 3)
+    big = len(sys.argv) > 2
     deps = [{"deployment_id": "d%d" % i, "team_id": "t", "criticality": rnd.randint(1, 5), "windows": list(range(7))} for i in range(nd)]
     st = State({"teams": [{"team_id": "t", "token": "t"}], "deployments": deps, "feed_token": "f", "scanner_token": "s", "ops_token": "o"})
     n = [0]
@@ -17,28 +18,28 @@ def run(seed):
         n[0] += 1
         r = process(st, c, "POST", path, {}, lambda: body, "k%d" % n[0]); assert r[0] in (200, 201), (r, body)
     eco = rnd.choice(["plain", "wren"])
-    names = ["p%d" % i for i in range(rnd.randint(2, 4))]
+    names = ["p%d" % i for i in range(rnd.randint(2, 5 if big else 4))]
     vers = {}
     for nm in names:
-        vs = sorted(rnd.sample(range(0, 5), rnd.randint(2, 4)))
+        vs = sorted(rnd.sample(range(0, 6), rnd.randint(2, 5 if big else 4)))
         vers[nm] = vs
         for v in vs:
             reqs = []
             for other in names:
                 if other != nm and rnd.random() < 0.35:
-                    lo = rnd.choice([None, rnd.randint(0, 3)]); hi = rnd.choice([None, rnd.randint(1, 4)])
+                    lo = rnd.choice([None, rnd.randint(0, 4)]); hi = rnd.choice([None, rnd.randint(1, 5)])
                     if lo is not None and hi is not None and not lo < hi: continue
                     reqs.append({"package": other, "range": {"introduced": None if lo is None else "%d.0.0" % lo, "fixed": None if hi is None else "%d.0.0" % hi}})
             post("feed", "/releases", {"ecosystem": eco, "package": nm, "version": "%d.0.0" % v, "day": 0, "requires": reqs})
     for a in range(rnd.randint(1, 4)):
-        nm = rnd.choice(names); hi = rnd.randint(1, 4)
+        nm = rnd.choice(names); hi = rnd.randint(1, 5 if big else 4)
         post("feed", "/advisories", {"advisory_id": "A%d" % a, "ecosystem": eco, "package": nm, "severity": rnd.randint(0, 100), "likelihood": 1, "ranges": [{"introduced": None, "fixed": "%d.0.0" % hi}], "day": 0})
     for d in deps:
         pk = [nm for nm in names if rnd.random() < 0.8] or names[:1]
         post("scanner", "/deployments/%s/scans" % d["deployment_id"], {"day": 1, "packages": [{"ecosystem": eco, "package": nm, "version": "%d.0.0" % rnd.choice(vers[nm])} for nm in pk]})
     if rnd.random() < 0.3 and vers[names[0]]:
         post("feed", "/yanks", {"ecosystem": eco, "package": names[0], "version": "%d.0.0" % vers[names[0]][-1], "day": 1})
-    slots = rnd.randint(0, 5)
+    slots = rnd.randint(0, 7 if big else 5)
     status, body, _ = process(st, "ops", "POST", "/plans", {}, lambda: {"day": 7, "slots": slots}, "pk")
     assert status == 201, body
     plan = body["plan"]["upgrades"]
