@@ -1,6 +1,9 @@
 # Exposure — built by a dark factory (Starfield Labs × BAND hackathon)
 
-This repository is the submission of **Katerina Koçi** (`katerinakoci98`) for the *Dark Factory* hackathon, exposure track.
+This repository is the submission of team **Rina & Romina** (Katerina Koçi, `katerinakoci98` on Band, and Romina) for the *Dark Factory* hackathon, **exposure track**. The factory was set up and dispatched by Katerina Koçi.
+
+Video: https://youtu.be/aMVJLzrClU4
+
 Every line under `stage-1/` … `stage-4/` was written by agents in one Band room. The human input was the four stage dispatches, one per stage; there was no steering in between.
 
 ## What is here
