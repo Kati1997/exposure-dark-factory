@@ -47,7 +47,7 @@ Found during the practice runs, before the submitted run:
 - **Codex seat could not work unattended.** A Codex seat in workspace-write mode could not reach the Band daemon. Unattended approval would have needed full access, so the coordinator moved to Claude Code Haiku.
 - **A reviewer hung in a long command.** It blocked for 40 minutes on a foreground server. The mandates now require timeouts, no foreground servers or containers, and cleanup.
 - **The implementer handed off without running the official check.** The mandate now requires the check, plus its result and the revision, in the handoff.
-- **Harness isolated mode does not work on Windows.** `--mode isolated` passes a Windows path into the Linux container and collects 0 tests. Every dispatch therefore says to use default mode.
+- **Harness isolated mode does not work on Windows.** `--mode isolated` passes a Windows path into the Linux container and collects 0 tests. Every dispatch therefore says to use default mode. After the run, the fresh public clone was verified in isolated mode with a one-expression local harness fix (`as_posix()`): stage-4 claims stage 4, with stages 1–4 passing (see README).
 - **A stage stalled at the 5-hour limit.** This happened in practice stage 2. As a result the submitted run dispatches stage by stage, each at a point where the usage window can hold it.
 
 During the submitted run:

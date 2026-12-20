@@ -47,6 +47,21 @@ Three Claude Code seats in Band Desktop, all in one room and one working folder:
 
 See `FACTORY.md` for the design and the run log.
 
-## Note on `--mode isolated`
+## Verification on a fresh clone (20 Dec 2026)
 
-The run was made on Windows 11. There, `python -m harness run --mode isolated` passes a backslash path into the Linux container (`challenges\exposure\test\stage_1`) and collects 0 tests, so every check in the run used the harness's default mode. `python -m harness check --track exposure` passes on this repository. On Linux or macOS the isolated mode should work as intended.
+The public repository was cloned fresh and checked the way the judges run it:
+
+| Check | Result |
+|---|---|
+| `python -m harness check --track exposure <clone>` (Linux) | ok: gates 1, 2 and the mandate part of gate 4 pass |
+| `harness run --stage 1 --mode isolated` | stage 1 pass, claimed stage 1 |
+| `harness run --stage 2 --mode isolated` | stages 1–2 pass, claimed stage 2 |
+| `harness run --stage 3 --mode isolated` | stages 1–3 pass, claimed stage 3 |
+| `harness run --stage 4 --mode isolated` | stages 1–4 pass, **claimed stage 4** |
+
+In each run the next stage's suite reports "fail", which is expected because that stage is out of scope. These runs use only the supplied sample of the tests.
+
+### Two harness quirks on Windows (not changes to this submission)
+
+- **`--mode isolated` collects 0 tests on Windows.** `harness/cli.py` passes the suite path to the Linux runner container as `str(path.relative_to(ROOT))`, which on Windows is `challenges\exposure\test\stage_1`. For the isolated runs above we used a local copy of the harness with that single expression changed to `.as_posix()`. The tests, the service and the mode were otherwise unchanged. During the factory run itself, all checks used the default (host) mode.
+- **`harness check` on Windows cannot read `room.json`.** Windows Python opens the file with the `cp1252` codec and fails on UTF-8 characters such as the "ç" in the participant name. On Linux the same file passes. `room.json` is the unchanged Band "Full transcript" download.
